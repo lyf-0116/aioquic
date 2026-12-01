@@ -1,6 +1,22 @@
 Changelog
 =========
 
+Unreleased
+----------
+
+QUIC
+~~~~
+
+* Prevent 0-RTT replay across connections: session tickets now bind 0-RTT
+  acceptance to a short age window and consume the ticket's early-data
+  allowance on its first resumption.
+* A client which receives a Retry now discards its 0-RTT keys and drops the
+  early-data frames rescheduled with the first flight, instead of replaying
+  the same 0-RTT data in the retried Initial. Version Negotiation keeps the
+  previous behaviour of resending the data in 1-RTT.
+* Reject retry tokens whose issuance timestamp is in the future, in addition
+  to tokens past their lifetime.
+
 1.9.2
 -----
 

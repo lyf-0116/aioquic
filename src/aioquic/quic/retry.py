@@ -66,6 +66,10 @@ class QuicRetryTokenHandler:
         # token is only valid for that connection ID (RFC 9000 section 17.2.5.2).
         if destination_cid != retry_source_connection_id:
             raise ValueError("Destination connection ID does not match.")
-        if now - issued_at > TOKEN_LIFETIME:
+        # The token is only accepted within its lifetime. An issuance
+        # timestamp in the future is rejected too, as such a token cannot have
+        # been created by this handler (RFC 9000 section 8.1.4).
+        age = now - issued_at
+        if age > TOKEN_LIFETIME or age < 0:
             raise ValueError("Token has expired.")
         return original_destination_connection_id

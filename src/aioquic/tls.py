@@ -1453,6 +1453,9 @@ class SessionTicket:
 
     max_early_data_size: int | None = None
     other_extensions: list[tuple[int, bytes]] = field(default_factory=list)
+    # Whether the 0-RTT allowance of this ticket has already been consumed by a
+    # server resumption, so a captured first flight cannot be replayed with it.
+    early_data_used: bool = False
 
     @property
     def is_valid(self) -> bool:

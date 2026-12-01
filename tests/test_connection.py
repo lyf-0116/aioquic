@@ -6,6 +6,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import replace
+from datetime import timedelta
 from typing import Any
 from unittest import skipIf
 from unittest.mock import patch
@@ -15,6 +16,7 @@ from aioquic.buffer import UINT_VAR_MAX, Buffer, encode_uint_var
 from aioquic.quic import events
 from aioquic.quic.configuration import SMALLEST_MAX_DATAGRAM_SIZE, QuicConfiguration
 from aioquic.quic.connection import (
+    MAX_EARLY_DATA_AGE,
     MAX_LOCAL_CHALLENGES,
     MAX_NETWORK_PATHS,
     MAX_PENDING_CRYPTO,
@@ -959,8 +961,11 @@ class QuicConnectionTimelineTest(QuicConnectionTestCase):
 
     def test_connect_with_0rtt_and_retry(self) -> None:
         """
-        Check the client answers a Retry by sending its 0-RTT data again in new
-        packets (RFC 9000 section 17.2.5.3).
+        Check the client answers a Retry by resending the same ClientHello in a
+        new Initial with the retry token (RFC 9000 section 17.2.5.3), but does
+        not replay its 0-RTT first flight: the early keys are discarded and
+        the rescheduled early-data frames are removed, so the same request is
+        not executed a second time.
         """
         client_ticket, ticket_store = self.create_session_ticket()
         retry_source_cid = bytes.fromhex("85abb547bf28be97")
@@ -996,33 +1001,34 @@ class QuicConnectionTimelineTest(QuicConnectionTestCase):
                 retry_token=bytes(16),
             )
 
-            # Client receives the Retry, sends INITIAL + 0-RTT data again.
+            # Client receives the Retry, resends the ClientHello in a new
+            # INITIAL with the retry token, without its 0-RTT data.
             now = self.advance_by_tick(now)
             client.receive_datagram(retry, SERVER_ADDR, now=now)
             items = client.datagrams_to_send(now=now)
             self.assertEqual(datagram_sizes(items), [1200])
             self.assertAlmostEqual(client.get_timer(), 0.3)
-            self.assertSentPackets(client, [1, 0, 1])
+            self.assertSentPackets(client, [1, 0, 0])
+            self.assertFalse(client._cryptos[tls.Epoch.ZERO_RTT].send.is_valid())
             self.assertEvents(client, [])
 
-            # Server receives INITIAL + 0-RTT data, sends INITIAL + HANDSHAKE and
-            # an ACK for the 0-RTT data.
+            # Server receives the retried INITIAL with the same ClientHello,
+            # resumes the session and sends INITIAL + HANDSHAKE. No 0-RTT data
+            # is carried, so the first flight's request does not run again.
             now = self.advance_by_tick(now)
             server.receive_datagram(items[0][0], CLIENT_ADDR, now=now)
             items = server.datagrams_to_send(now=now)
             self.assertEqual(datagram_sizes(items), [1200])
             self.assertAlmostEqual(server.get_timer(), 0.35)
-            self.assertSentPackets(server, [1, 1, 1])
-            self.assertEvents(
-                server, [events.ProtocolNegotiated, events.StreamDataReceived]
-            )
+            self.assertSentPackets(server, [1, 1, 0])
+            self.assertEvents(server, [events.ProtocolNegotiated])
 
             # Client receives INITIAL + HANDSHAKE and the ACK, sends FINISHED.
             now = self.advance_by_tick(now)
             client.receive_datagram(items[0][0], SERVER_ADDR, now=now)
             items = client.datagrams_to_send(now=now)
             self.assertEqual(datagram_sizes(items), [1200])
-            self.assertAlmostEqual(client.get_timer(), 0.45)
+            self.assertAlmostEqual(client.get_timer(), 0.5)
             self.assertSentPackets(client, [0, 1, 1])
             self.assertEvents(
                 client, [events.ProtocolNegotiated] + HANDSHAKE_COMPLETED_EVENTS
@@ -1032,9 +1038,9 @@ class QuicConnectionTimelineTest(QuicConnectionTestCase):
             now = self.advance_by_tick(now)
             server.receive_datagram(items[0][0], CLIENT_ADDR, now=now)
             items = server.datagrams_to_send(now=now)
-            self.assertEqual(datagram_sizes(items), [231])
+            self.assertEqual(datagram_sizes(items), [229])
             self.assertAlmostEqual(server.get_timer(), 0.525)
-            self.assertSentPackets(server, [0, 0, 2])
+            self.assertSentPackets(server, [0, 0, 1])
             self.assertEvents(server, HANDSHAKE_COMPLETED_EVENTS)
 
             # Client receives HANDSHAKE_DONE, sends ACK.
@@ -1045,6 +1051,21 @@ class QuicConnectionTimelineTest(QuicConnectionTestCase):
             self.assertAlmostEqual(client.get_timer(), 60.3)  # idle timeout
             self.assertSentPackets(client, [0, 0, 1])
             self.assertEvents(client, [])
+
+            # The connection remains usable: data sent after the Retry is
+            # carried in 1-RTT and delivered to the server.
+            stream_id = client.get_next_available_stream_id()
+            client.send_stream_data(stream_id, b"after-retry", end_stream=True)
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [42])
+            self.assertSentPackets(client, [0, 0, 2])
+            now = self.advance_by_tick(now)
+            server.receive_datagram(items[0][0], CLIENT_ADDR, now=now)
+            event = server.next_event()
+            assert isinstance(event, events.StreamDataReceived)
+            self.assertEqual(event.data, b"after-retry")
+            self.assertTrue(event.end_stream)
+            self.assertIsNone(server.next_event())
 
     def test_connect_with_0rtt_and_version_negotiation(self) -> None:
         """
@@ -1138,6 +1159,120 @@ class QuicConnectionTimelineTest(QuicConnectionTestCase):
             self.assertSentPackets(client, [0, 0, 1])
             self.assertEqual(client._loss.bytes_in_flight, 0)
             self.assertEvents(client, [])
+
+    def test_connect_with_0rtt_replay_across_connections(self) -> None:
+        """
+        Check the same captured first flight cannot run its 0-RTT data on two
+        server connections sharing a ticket store.
+
+        The ticket's 0-RTT allowance is consumed by its first resumption, so the
+        second connection resumes the session without 0-RTT and drops the
+        replayed early packet (RFC 9000 section 9.2).
+        """
+        client_ticket, ticket_store = self.create_session_ticket()
+        label = next(iter(ticket_store.tickets))
+
+        with client_and_server(
+            client_options={"session_ticket": client_ticket},
+            handshake=False,
+            server_kwargs={"session_ticket_fetcher": ticket_store.tickets.get},
+        ) as (client, server_first):
+            server_second_configuration = QuicConfiguration(
+                is_client=False, quic_logger=QuicLogger()
+            )
+            load_cert_chain(
+                server_second_configuration, SERVER_CERTFILE, SERVER_KEYFILE
+            )
+            server_second = QuicConnection(
+                configuration=server_second_configuration,
+                original_destination_connection_id=(
+                    client.original_destination_connection_id
+                ),
+                session_ticket_fetcher=ticket_store.tickets.get,
+            )
+            server_second._ack_delay = 0
+            disable_packet_pacing(server_second)
+            self.watch_timers(client, server_first, server_second)
+
+            # Client sends its first flight: INITIAL with the ticket and the
+            # 0-RTT request.
+            now = 0.0
+            client.connect(SERVER_ADDR, now=now)
+            stream_id = client.get_next_available_stream_id()
+            client.send_stream_data(stream_id, b"hello", end_stream=True)
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [1200])
+            self.assertSentPackets(client, [1, 0, 1])
+            first_flight = items[0][0]
+
+            # The first server connection processes the 0-RTT request once.
+            now = self.advance_by_tick(now)
+            server_first.receive_datagram(first_flight, CLIENT_ADDR, now=now)
+            items = server_first.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [1200])
+            received = [
+                event
+                for event in iter(server_first.next_event, None)
+                if isinstance(event, events.StreamDataReceived)
+            ]
+            self.assertEqual(
+                received,
+                [
+                    events.StreamDataReceived(
+                        data=b"hello", end_stream=True, stream_id=stream_id
+                    )
+                ],
+            )
+            self.assertTrue(ticket_store.tickets[label].early_data_used)
+
+            # The same first flight is replayed to a second connection using
+            # the same ticket. Its 0-RTT allowance is already consumed, so the
+            # early packet has no decryption key and is dropped.
+            now = self.advance_by_tick(now)
+            with self.assertPacketsDropped(server_second, ["key_unavailable"]):
+                server_second.receive_datagram(first_flight, CLIENT_ADDR, now=now)
+            self.assertEvents(server_second, [events.ProtocolNegotiated])
+            self.assertIsNone(server_second.next_event())
+
+    def test_connect_with_0rtt_ticket_age_window(self) -> None:
+        """
+        Check a ticket whose 0-RTT allowance is older than the age window
+        resumes the session without 0-RTT, so an aged captured first flight
+        cannot be replayed (RFC 9000 section 9.2).
+        """
+        client_ticket, ticket_store = self.create_session_ticket()
+        label = next(iter(ticket_store.tickets))
+        ticket_store.tickets[label] = replace(
+            ticket_store.tickets[label],
+            not_valid_before=(
+                ticket_store.tickets[label].not_valid_before
+                - timedelta(seconds=MAX_EARLY_DATA_AGE + 1)
+            ),
+        )
+
+        with client_and_server(
+            client_options={"session_ticket": client_ticket},
+            handshake=False,
+            server_kwargs={"session_ticket_fetcher": ticket_store.pop},
+        ) as (client, server):
+            self.watch_timers(client, server)
+
+            # Client sends INITIAL with the aged ticket and its 0-RTT request.
+            now = 0.0
+            client.connect(SERVER_ADDR, now=now)
+            stream_id = client.get_next_available_stream_id()
+            client.send_stream_data(stream_id, b"hello", end_stream=True)
+            items = client.datagrams_to_send(now=now)
+            self.assertEqual(datagram_sizes(items), [1200])
+            first_flight = items[0][0]
+
+            # The server resumes the session but withholds 0-RTT keys, so the
+            # early packet is dropped and no application data is delivered.
+            now = self.advance_by_tick(now)
+            with self.assertPacketsDropped(server, ["key_unavailable"]):
+                server.receive_datagram(first_flight, CLIENT_ADDR, now=now)
+            self.assertEvents(server, [events.ProtocolNegotiated])
+            self.assertFalse(server._cryptos[tls.Epoch.ZERO_RTT].recv.is_valid())
 
     def test_connect_with_0rtt_without_loss(self) -> None:
         """

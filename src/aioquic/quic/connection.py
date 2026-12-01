@@ -79,6 +79,10 @@ EPOCH_SHORTCUTS = {
     "1": tls.Epoch.ONE_RTT,
 }
 MAX_EARLY_DATA = 0xFFFFFFFF
+# Maximum age of a session ticket whose 0-RTT data is accepted, so the window
+# in which a captured first flight can be replayed stays short (RFC 9000
+# section 9.2).
+MAX_EARLY_DATA_AGE = 30.0
 MAX_REMOTE_CHALLENGES = 32
 MAX_LOCAL_CHALLENGES = 5
 MAX_NETWORK_PATHS = 8
@@ -1841,6 +1845,26 @@ class QuicConnection:
                     "Rejecting 0-RTT data as %s is lower than in the ticket", attr
                 )
                 return replace(ticket, max_early_data_size=None)
+
+        # Bound the replay window by the ticket's age (RFC 9000 section 9.2).
+        age = (tls.utcnow() - ticket.not_valid_before).total_seconds()
+        if age > MAX_EARLY_DATA_AGE:
+            self._logger.info(
+                "Rejecting 0-RTT data as the ticket is older than %s seconds",
+                MAX_EARLY_DATA_AGE,
+            )
+            return replace(ticket, max_early_data_size=None)
+
+        # Consume the ticket's 0-RTT allowance on its first resumption, so the
+        # same first flight cannot be accepted on a second connection. The
+        # application store returns the same ticket object, which carries the
+        # marker across connections.
+        if ticket.early_data_used:
+            self._logger.info(
+                "Rejecting 0-RTT data as the session ticket was already used"
+            )
+            return replace(ticket, max_early_data_size=None)
+        ticket.early_data_used = True
         return ticket
 
     def _find_network_path(self, addr: NetworkAddress) -> QuicNetworkPath:
@@ -3484,6 +3508,12 @@ class QuicConnection:
                     cid=header.source_cid, is_client=True, version=version
                 )
             self._loss.on_first_flight_rejected(now=now)
+            # Unlike a Version Negotiation, a Retry is an address-validation
+            # gate and must not carry the same 0-RTT first flight a second
+            # time: invalidate the early keys and strip the frames the loss
+            # handlers just rescheduled. The ClientHello CRYPTO data stays
+            # queued and is resent in the new Initial.
+            self._discard_early_data_after_retry()
         else:
             # Unexpected or invalid retry packet.
             if self._quic_logger is not None:
@@ -3495,6 +3525,22 @@ class QuicConnection:
                         "raw": {"length": header.packet_length},
                     },
                 )
+
+    def _discard_early_data_after_retry(self) -> None:
+        """
+        Abandon the 0-RTT data of the first flight rejected by a Retry.
+
+        `on_first_flight_rejected` reschedules every sent frame, including the
+        0-RTT STREAM frames. Those frames are removed from the stream senders
+        and the client's 0-RTT send keys are torn down, so the retried flight
+        contains only the Initial with the same ClientHello and retry token.
+        This is deliberately not done on the Version Negotiation path, where
+        the application data is re-sent in 1-RTT after the version switch.
+        """
+        if self._cryptos[tls.Epoch.ZERO_RTT].send.is_valid():
+            self._cryptos[tls.Epoch.ZERO_RTT].send.teardown()
+        for stream in self._streams.values():
+            stream.sender.discard_pending_data()
 
     def _receive_version_negotiation_packet(
         self, header: QuicHeader, now: float

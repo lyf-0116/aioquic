@@ -104,3 +104,43 @@ class QuicRetryTokenHandlerTest(TestCase):
             handler.validate_token(
                 address=address, destination_cid=b"12345678", token=token, now=10.0
             )
+
+    def test_retry_token_issued_in_the_future(self) -> None:
+        address = ("127.0.0.1", 1234)
+        original_destination_connection_id = b"\x08\x07\x06\05\x04\x03\x02\x01"
+        retry_source_connection_id = b"abcdefgh"
+
+        handler = QuicRetryTokenHandler()
+
+        # A token whose issuance timestamp is ahead of the validation clock
+        # is outside the accepted time window, even though it is not old.
+        token = handler.create_token(
+            address=address,
+            original_destination_connection_id=original_destination_connection_id,
+            retry_source_connection_id=retry_source_connection_id,
+            now=100.0,
+        )
+        with self.assertRaisesMessage(ValueError, "Token has expired."):
+            handler.validate_token(
+                address=address,
+                destination_cid=retry_source_connection_id,
+                token=token,
+                now=10.0,
+            )
+
+        # A token created and validated at the same instant is still accepted.
+        token = handler.create_token(
+            address=address,
+            original_destination_connection_id=original_destination_connection_id,
+            retry_source_connection_id=retry_source_connection_id,
+            now=10.0,
+        )
+        self.assertEqual(
+            handler.validate_token(
+                address=address,
+                destination_cid=retry_source_connection_id,
+                token=token,
+                now=10.0,
+            ),
+            original_destination_connection_id,
+        )

@@ -372,6 +372,18 @@ class QuicStreamSender:
 
         return frame
 
+    def discard_pending_data(self) -> None:
+        """
+        Drop the data and FIN waiting to be retransmitted.
+
+        This is used after a Retry rejects the client's first flight: the
+        0-RTT frames rescheduled by the loss handlers are removed instead of
+        being sent again, so the same early data is not replayed.
+        """
+        self._pending = RangeSet()
+        self._pending_eof = False
+        self.buffer_is_empty = True
+
     def get_reset_frame(self) -> QuicResetStreamFrame:
         """
         Return the RESET_STREAM or RESET_STREAM_AT frame to send.
